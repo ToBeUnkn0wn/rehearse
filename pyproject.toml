@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rehearse"
+version = "0.1.0"
+description = "A dry run for the real world: preview what a command or an MCP tool call would do, without it happening."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+]
+
+[project.optional-dependencies]
+tls = ["cryptography>=41"]
+
+[project.scripts]
+rehearse = "rehearse.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

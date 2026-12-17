@@ -1,0 +1,19 @@
+{
+  "servers": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/project"]
+    },
+    "github": {
+      "command": "github-mcp-server",
+      "args": ["stdio"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "put-your-token-here" },
+      "timeout": 120
+    }
+  },
+  "policy": {
+    "read": ["files__read_*", "files__list_*", "files__search_*", "github__get_*", "github__list_*", "github__search_*"],
+    "write": ["*__delete_*", "github__merge_*"],
+    "approval": "human"
+  }
+}
