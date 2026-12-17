@@ -100,6 +100,11 @@ rehearse apply 20261216-205940-fef5ef
 
 `apply` copies the recorded changes into the real folder only if every file it touches still has the hash it
 had when the rehearsal started. Otherwise it lists the conflicts and writes nothing (`--force` overrides).
+It checks every change before it writes anything. It never writes through a symlink or junction in the real
+folder, or to a path that resolves outside it, and checks again just before each write; `--force` does not
+override that. Deletions go first and writes after, so a file that became a folder (or the reverse) applies.
+On Windows and macOS a case-only rename (`Notes.txt` to `notes.txt`) is applied as a rename. If a write fails
+part-way, the changes that were written are printed and recorded under `applied` in `report.json`.
 Network requests are never replayed.
 
 ### What `run` does
@@ -107,9 +112,19 @@ Network requests are never replayed.
 1. Copies the current folder to `<REHEARSE_TMP or system temp>/rehearse/shadows/<run-id>/work`, hashing every
    file on the way. Symlinks are copied as links and never followed (a link that points outside the folder is
    reported, because writes through it are real). Windows junctions are not copied.
+   Git: a `.git` folder is copied with the rest, so git commands change only the copy (a `core.worktree`
+   setting is removed from the copy). A `.git` file (linked worktree, submodule, `--separate-git-dir`) names a
+   git dir by path; when that git dir is outside the folder, the copy gets its own git dir (refs, HEAD, index,
+   config, hooks; objects are only read from the real repository) and its `.git` file points there. Git state
+   changes made that way are thrown away and never applied. `GIT_CEILING_DIRECTORIES` stops git from finding
+   a repository above the copy, and `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`,
+   `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` are removed. If the copy cannot get its own
+   git dir, the report says so under NOT contained and `--strict` refuses the run.
 2. Starts a capture proxy on 127.0.0.1 and runs the command in the copy, with `HTTP_PROXY`, `HTTPS_PROXY`,
    `ALL_PROXY` (and lowercase), `npm_config_proxy`/`npm_config_https_proxy` pointing at it, `NO_PROXY`
-   emptied and `NODE_USE_ENV_PROXY=1`. The command gets no stdin.
+   emptied and `NODE_USE_ENV_PROXY=1`. The command gets no stdin. On Windows a bare program name is looked
+   up the way `cmd.exe` does it: the copy first, then `PATH`, with the `PATHEXT` extensions, so
+   `rehearse run -- build` runs the copy's `build.bat`.
 3. Redirects `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `XDG_*` (and `TMPDIR`,
    `HOMEDRIVE`/`HOMEPATH`) into a throwaway home, unless you pass `--real-home`.
 4. With the `tls` extra: makes a CA for this run only, mints a certificate per host, and points
@@ -128,14 +143,17 @@ Network requests are never replayed.
    real folder to prove it did not change, writes the report, and deletes the copy (`--keep-shadow` keeps it).
 
 Reports are saved to `<REHEARSE_HOME or ~/.rehearse>/runs/<run-id>/report.json`, with the changed files next
-to them so `apply` works later. Full stdout and stderr are saved as `stdout.txt` and `stderr.txt`.
+to them so `apply` works later. Full stdout and stderr are saved as `stdout.txt` and `stderr.txt`. On Linux
+and macOS the runs, tickets and shadow folders are created readable by you only (folders 0700, files 0600).
+The printed report shows terminal escapes and other control characters in program output, diffs, URLs and
+headers as `\u{...}`, so a rehearsed command cannot redraw the report on screen.
 
 ### Options
 
 | option | meaning |
 |---|---|
 | `--net capture` | default. Nothing leaves the machine. Every request is recorded and answered with `--fake-status` (default 200), body `{"rehearse":"captured"}`, header `X-Rehearse: captured`. |
-| `--net reads` | GET, HEAD and OPTIONS are really sent (with normal certificate checks) and recorded; everything else is captured. |
+| `--net reads` | GET, HEAD and OPTIONS are really sent (with normal certificate checks) and recorded; everything else is captured. A request is recorded before it is sent, so one that got no answer before the run ended is listed as `forwarded-no-answer`. Requests addressed to the proxy itself are refused. |
 | `--net block` | every request is recorded and refused with 403. |
 | `--exclude GLOB` | do not copy matching paths (repeatable). Excluded paths are not checked either; the report says so. |
 | `--max-size MB` | refuse to copy a folder larger than this (default 2000, 0 = no limit). |
@@ -149,22 +167,30 @@ to them so `apply` works later. Full stdout and stderr are saved as `stdout.txt`
 
 Preflight warns about arguments that are absolute paths (outside the folder, or into the real folder instead
 of the copy) and about programs that ignore HTTP proxies (`ssh, scp, sftp, rsync, psql, mysql, redis-cli,
-mongosh, nc, telnet, ftp`). With `--strict` these refuse the run.
+mongosh, nc, telnet, ftp`). On Windows, root-relative paths (`\Users\you\out.txt`, `/Users/you/out.txt`) and
+drive-relative paths (`C:out.txt`) count as outside the copy too; a lone `/x` is taken as a switch. With
+`--strict` these refuse the run.
 
 Exit codes of `rehearse run`: 0 when the rehearsal itself worked (the command's own exit code is in the
 report), 2 when it was refused (preflight, too big, no command), 1 for internal errors.
 
-Secrets in requests: `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, any header
-whose name contains `token`, `secret` or `key`, sensitive query parameters, URL userinfo, Bearer/Basic tokens,
-and JSON, form or multipart fields named like `password`, `token`, `secret`, `api_key`, `access_token`,
-`client_secret` are replaced with `[redacted N chars]` before anything is stored or printed. Binary bodies are
-stored as base64 and are not redacted.
+Secrets in requests: headers, query parameters and JSON, form or multipart fields with a secret name, URL
+userinfo, Bearer/Basic tokens and bot tokens in a URL path (`/bot123456:ABC.../`) are replaced with
+`[redacted N chars]` before anything is stored or printed. One name rule is used everywhere (requests, command
+lines, program output). Names are split into words first, so `accessToken`, `access-token` and `ACCESS_TOKEN`
+are the same. A name is secret when any word is `password`, `passwd`, `passphrase`, `secret`, `apikey` or
+`credential(s)`, or its last word is one of `token`, `key`, `secret`, `password`, `pwd`, `pass`, `auth`,
+`authorization`, `authentication`, `cookie`, `signature`, `sig`, `session`, `otp`, `bearer` (for example
+`X-Auth`, `clientSecret`, `privateKey`, `aws_secret_access_key`, `X-Amz-Signature`, `key`). `token` and `key`
+count only as the last word, so `max_tokens` and `token_count` stay visible. Binary bodies are stored as
+base64 and are not redacted.
 
 Secrets in the command line and its output: the command runs with its real arguments, but only a redacted
 copy is printed or saved (report text, `report.json`, `rehearse runs`). That covers header-style arguments
 (`Authorization: ...`, `X-Api-Key: ...`), `-u user:pass` / `--user`, secret-named flags (`--token X`,
-`--password X`, `--api-key=X`), sensitive `key=value` pairs (also inside a `-d` body or a URL query),
-quoted pairs in code strings, URL userinfo and bare `Bearer`/`Basic` tokens. The command's stdout and stderr
+`--password X`, `--api-key=X`, `--accessToken X`), sensitive `key=value` pairs (also inside a `-d` body, a URL
+query or a `sh -c` string such as `AWS_SECRET_ACCESS_KEY=...`), quoted pairs and keyword arguments in code
+strings, `mysql -pPASSWORD`, URL userinfo, bot tokens in URLs and bare `Bearer`/`Basic` tokens. The command's stdout and stderr
 get the same pattern pass before they are saved or printed, and every secret value found in the command line
 is also removed wherever else it appears. This is pattern based: a secret printed with no recognisable
 context (and not on the command line) can be missed, and the report says so. Copies of changed files kept for
@@ -270,15 +296,27 @@ Arguments:
     | The deploy is done.
     | Rollback plan is in the wiki.
 
-Approve this exact call? It will run once when the agent commits it. [y/N] y
+Summary of mail/send_message, 2 argument(s), one line each (long values are cut here, not above):
+  = "to": "pat@example.com"
+  = "text": "The deploy is done.\nRollback plan is in the wiki."
+
+Approve this exact call (2 argument(s))? It will run once when the agent commits it. [y/N] y
 Approved ticket 16f582dd. The agent can now call rehearse_commit with {"ticket": "16f582dd"}.
 ```
 
 Then `rehearse_commit` forwards exactly the stored arguments once and saves the result on the ticket. A ticket
 runs at most once (`committed`, or `failed` with the error). Each ticket stores a sha256 of its server, tool
-and arguments; if the file is edited after creation or approval, commit refuses. The human-side preview never
-shortens strings, and control characters (terminal escapes, bidi overrides, zero-width characters) are shown
-as `\u{...}` so an argument cannot hide text from the person approving it.
+and arguments; if the file is edited after creation or approval, commit refuses. The human-side preview shows
+every string in full, with control characters (terminal escapes, bidi overrides, zero-width characters) shown
+as `\u{...}`. Argument names are always shown on one line with newlines escaped. Right above the prompt, a
+summary repeats every argument on one line each (newlines shown as `\n`, long values cut and marked), and the
+prompt states the number of arguments, so an argument cannot hide text from the person approving it or push
+the real fields off the screen with a fake preview.
+
+If the gate stops during a commit (crash, killed process), the ticket stays `committing` and is never sent
+again. Its lock file records the gate's process id; once that process is gone (or the lock is a day old),
+`rehearse discard <id>` closes the ticket and notes that the call may or may not have run. Discard and commit
+take the same lock, so they cannot overlap.
 
 Agent tools: `rehearse_pending`, `rehearse_show {ticket}`, `rehearse_commit {ticket}`,
 `rehearse_discard {ticket}`, `rehearse_status`. Human commands: `rehearse tickets [--all]`,
@@ -290,7 +328,8 @@ gate then only adds a preview step. Use it only when you want the preview and th
 The gate is a seatbelt, not a jail. Tickets are JSON files in `<REHEARSE_HOME>/tickets/`. An agent that also
 has shell or file access to that folder can approve its own ticket (or rewrite one and its hash). If that
 matters, set `REHEARSE_HOME` to a folder the agent cannot write. Tickets hold the full arguments, including
-any secrets the agent passed, so keep the folder private.
+any secrets the agent passed, so keep the folder private. On Linux and macOS rehearse creates the tickets
+folder as 0700 and ticket files as 0600; on Windows they keep the default permissions of the folder.
 
 ## What it does not do
 
@@ -315,6 +354,9 @@ any secrets the agent passed, so keep the folder private.
 - Processes the command leaves running are killed when it exits (process group on Linux/macOS, job object on
   Windows). A process that leaves its group (`setsid`) or is started by another service escapes this.
 - Empty directories are not tracked. Responses in `--net reads` mode are held in memory in full.
+- Git in the rehearsal only reaches what is described in step 1 of "What `run` does". A copied `.git` folder
+  still lists the repository's other linked worktrees by their real paths, so `git worktree remove` given the
+  real path of one of them deletes that real folder, like any other write outside the copy.
 - Network requests are recorded, never replayed.
 
 ## Roadmap

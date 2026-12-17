@@ -4,6 +4,7 @@ import os
 import shlex
 import subprocess
 
+from . import term
 from .paths import write_json_atomic
 
 HOME_VARS = ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
@@ -68,6 +69,10 @@ def containment(ctx):
     else:
         no.append("Processes the command left running after it exited were NOT stopped (no job/process-group "
                   "handle in this run).")
+    for note in ctx.get("git_contained", []):
+        yes.append("Git: " + note)
+    for note in ctx.get("git_not_contained", []):
+        no.append("Git: " + note)
     for note in ctx.get("copy_notes", []):
         no.append("Copy: " + note)
     return {"contained": yes, "not_contained": no, "real_dir_unchanged": not changed}
@@ -207,4 +212,6 @@ def render_text(report):
     if n_add or n_mod or n_del:
         L.append("Apply the file changes for real: rehearse apply %s   (network requests are never replayed)"
                  % report["run_id"])
-    return "\n".join(L) + "\n"
+    # program output, diffs, URLs and headers are untrusted: terminal escapes and other control characters
+    # are shown as \u{...} so they cannot rewrite the report on screen
+    return term.visible("\n".join(L) + "\n")

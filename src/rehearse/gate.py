@@ -453,12 +453,10 @@ class Gate:
                 lines.append("Result: %s" % json.dumps(t["result"], ensure_ascii=False)[:8000])
             return text_result("\n".join(lines))
         if name == "rehearse_discard":
-            if t.get("status") not in ("pending", "approved"):
-                return text_result("rehearse: ticket %s is %s and cannot be discarded" % (tid, t.get("status")),
-                                   is_error=True)
-            t["status"] = "discarded"
-            t["discarded_at"] = now_iso()
-            tickets.save(t, self.ticket_folder)
+            try:
+                tickets.discard(tid, self.ticket_folder)
+            except tickets.TicketError as exc:
+                return text_result("rehearse: %s" % exc, is_error=True)
             return text_result("Ticket %s discarded. It will never run." % tid)
         if name == "rehearse_commit":
             return self.commit(tid)
@@ -472,7 +470,12 @@ class Gate:
                 if status == "committed":
                     return text_result("rehearse: ticket %s was already committed at %s. A ticket runs once."
                                        % (tid, t.get("committed_at")), is_error=True)
-                if status in ("committing", "failed", "discarded"):
+                if status == "committing":
+                    return text_result(
+                        "rehearse: ticket %s is committing: an earlier commit was interrupted, so the call may or "
+                        "may not have run on the server. It will not be sent again. `rehearse discard %s` closes "
+                        "it." % (tid, tid), is_error=True)
+                if status in ("failed", "discarded"):
                     return text_result("rehearse: ticket %s is %s and cannot be committed." % (tid, status),
                                        is_error=True)
                 if status != "approved":

@@ -12,8 +12,9 @@ import traceback
 
 from . import __version__, preflight, procutil, redact, report, shadow, tickets, tls
 from .netproxy import CaptureProxy
-from .paths import (home_root, new_run_id, now_iso, read_json, runs_dir, shadows_dir, tmp_root,
-                    write_json_atomic)
+from .paths import (home_root, make_private_dir, new_run_id, now_iso, open_private, read_json, runs_dir,
+                    shadows_dir, tmp_root, write_json_atomic)
+from .term import one_line, visible
 
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED = 0, 1, 2
 PROXY_VARS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
@@ -91,7 +92,7 @@ def _inside(path, root):
 
 # ----------------------------------------------------------------------------- run
 
-def build_env(proxy_url, home_dir, bundle_path):
+def build_env(proxy_url, home_dir, bundle_path, git_ceiling=None):
     env = dict(os.environ)
     for var in PROXY_VARS:
         _set_env(env, var, proxy_url)
@@ -130,7 +131,30 @@ def build_env(proxy_url, home_dir, bundle_path):
                 _set_env(env, "HOMEDRIVE", drive)
                 _set_env(env, "HOMEPATH", rest)
                 home_vars += ["HOMEDRIVE", "HOMEPATH"]
+    if git_ceiling:
+        # git must not find a repository above the copy (a parent of the real folder, or a home folder that
+        # is a repository and holds the temp folder), and must not be sent to the real one by GIT_DIR & co.
+        for var in shadow.GIT_ENV_VARS:
+            for k in [k for k in env if k.upper() == var]:
+                del env[k]
+        _set_env(env, "GIT_CEILING_DIRECTORIES", git_ceiling)
     return env, home_vars
+
+
+def _win_which(prog, dirs, pathext):
+    """Find prog the way cmd.exe does: each folder in order, the name as given if it has a PATHEXT
+    extension, otherwise the name plus each PATHEXT extension."""
+    exts = [e for e in pathext.split(";") if e]
+    has_ext = os.path.splitext(prog)[1].lower() in [e.lower() for e in exts]
+    names = [prog] if has_ext else [prog + e for e in exts]
+    for d in dirs:
+        if not d:
+            continue
+        for name in names:
+            path = os.path.join(d.strip('"'), name)
+            if os.path.isfile(path):
+                return path
+    return None
 
 
 def _resolve_program(argv, work, env):
@@ -138,7 +162,13 @@ def _resolve_program(argv, work, env):
     if os.path.dirname(prog) and not os.path.isabs(prog):
         # a relative path like ./build.sh must run the copy, not the real file
         return [os.path.join(work, prog)] + argv[1:]
-    found = shutil.which(prog, path=env.get("PATH"))
+    if os.name == "nt" and not os.path.dirname(prog):
+        # like cmd.exe: the current folder (the copy, never the real folder) first, then PATH, with PATHEXT
+        path_var = next((v for k, v in env.items() if k.upper() == "PATH"), "")
+        pathext = next((v for k, v in env.items() if k.upper() == "PATHEXT"), "") or ".COM;.EXE;.BAT;.CMD"
+        found = _win_which(prog, [work] + path_var.split(os.pathsep), pathext)
+    else:
+        found = shutil.which(prog, path=env.get("PATH"))
     if found is None and not os.path.isabs(prog):
         return None
     return [found or prog] + argv[1:]
@@ -162,7 +192,7 @@ def cmd_run(opts, command):
     if opts.strict and blocking:
         _err("rehearse: refused to start (--strict):")
         for f in blocking:
-            _err("  - " + redact.redact_output(f["message"], secrets))
+            _err("  - " + visible(redact.redact_output(f["message"], secrets)))
         return EXIT_REFUSED
     warnings = [redact.redact_output(f["message"], secrets) for f in findings]
 
@@ -173,14 +203,35 @@ def cmd_run(opts, command):
     prune = [p for p in (tmp_root(), home_root()) if _inside(p, cwd)]
     max_bytes = None if opts.max_size <= 0 else int(opts.max_size * 1024 * 1024)
     started = time.time()
+    make_private_dir(tmp_root())
+    make_private_dir(shadows_dir())
+    git_entries = []
     try:
-        before, copy_notes = shadow.copy_tree(cwd, work, opts.exclude, prune, max_bytes)
+        before, copy_notes = shadow.copy_tree(cwd, work, opts.exclude, prune, max_bytes, git_entries)
     except shadow.ShadowError as exc:
         shutil.rmtree(shadow_root, ignore_errors=True)
         _err("rehearse: refused: %s" % exc)
         return EXIT_REFUSED
 
     warnings.extend(copy_notes)
+    git_yes, git_no, git_rewritten = shadow.isolate_git(cwd, work, os.path.join(shadow_root, "git"), git_entries)
+    if not any(rel == ".git" for rel, _kind in git_entries):
+        outer = shadow.enclosing_git_repo(cwd)
+        if outer:
+            git_yes.append("this folder is inside the git repository at %s, which was not copied. Git commands in "
+                           "the rehearsal find no repository (GIT_CEILING_DIRECTORIES stops them at the copy), so "
+                           "they fail instead of changing the real one." % outer)
+    dropped = [v for v in shadow.GIT_ENV_VARS if any(k.upper() == v for k in os.environ)]
+    if dropped:
+        git_yes.append("removed %s from the environment, because they point git at a real repository"
+                       % ", ".join(dropped))
+    warnings.extend("Git: " + n for n in git_no)
+    if opts.strict and git_no:
+        shutil.rmtree(shadow_root, ignore_errors=True)
+        _err("rehearse: refused to start (--strict):")
+        for n in git_no:
+            _err("  - " + visible(n))
+        return EXIT_REFUSED
     home_dir = None if opts.real_home else os.path.join(shadow_root, "home")
     ca = None
     bundle = None
@@ -196,7 +247,7 @@ def cmd_run(opts, command):
 
     proxy = CaptureProxy(opts.net, opts.fake_status, ca, debug=bool(os.environ.get("REHEARSE_DEBUG")),
                          tls_off_reason="turned off with --no-tls" if opts.no_tls else "install rehearse[tls]").start()
-    env, home_vars = build_env(proxy.url, home_dir, bundle)
+    env, home_vars = build_env(proxy.url, home_dir, bundle, git_ceiling=shadow_root)
     if ca is not None:
         _set_env(env, "CURL_HOME", curl_home)
 
@@ -252,13 +303,16 @@ def cmd_run(opts, command):
         shutil.rmtree(os.path.join(shadow_root, "ca"), ignore_errors=True)
     finished = time.time()
 
-    os.makedirs(run_dir, exist_ok=True)
+    if not os.path.isdir(home_root()):
+        make_private_dir(home_root())
+    make_private_dir(runs_dir())
+    make_private_dir(run_dir)
     # program output is redacted (pattern based) before it is saved or printed
     out_text = redact.redact_output((stdout or b"").decode("utf-8", errors="replace"), secrets)
     err_text = redact.redact_output((stderr or b"").decode("utf-8", errors="replace"), secrets)
-    with open(os.path.join(run_dir, "stdout.txt"), "w", encoding="utf-8", newline="") as f:
+    with open_private(os.path.join(run_dir, "stdout.txt"), "w", encoding="utf-8", newline="") as f:
         f.write(out_text)
-    with open(os.path.join(run_dir, "stderr.txt"), "w", encoding="utf-8", newline="") as f:
+    with open_private(os.path.join(run_dir, "stderr.txt"), "w", encoding="utf-8", newline="") as f:
         f.write(err_text)
     exit_info["stdout_tail"] = _tail(out_text)
     exit_info["stderr_tail"] = _tail(err_text)
@@ -270,6 +324,10 @@ def cmd_run(opts, command):
         if r.get("tls_rejected"):
             warnings.append(r["note"])
     after = shadow.snapshot_tree(work, opts.exclude)
+    for rel, sha in git_rewritten.items():
+        # files rehearse itself changed in the copy to keep git away from the real repository
+        if rel in before and after.get(rel, {}).get("sha256") == sha:
+            after[rel] = before[rel]
     changes = shadow.build_changes(cwd, work, before, after, os.path.join(run_dir, "files"))
     changes["home_writes"] = shadow.list_files(home_dir) if home_dir else None
 
@@ -282,6 +340,7 @@ def cmd_run(opts, command):
         "excludes": list(opts.exclude), "home_redirected": home_dir is not None, "home_dir": home_dir,
         "home_vars": home_vars, "net_mode": opts.net, "tls_visible": ca is not None, "tls_reason": tls_reason,
         "ca_vars": CA_VARS + ["CURL_HOME"], "leftovers_killed": leftovers_killed, "copy_notes": copy_notes,
+        "git_contained": git_yes, "git_not_contained": git_no,
     }
     rep = {
         "rehearse_version": __version__,
@@ -314,7 +373,7 @@ def cmd_run(opts, command):
             _err("rehearse: note: could not fully remove %s (a process may still hold files there)" % shadow_root)
 
     if opts.json:
-        _out(json.dumps(rep, indent=2, ensure_ascii=False) + "\n")
+        _out(json.dumps(rep, indent=2, ensure_ascii=True) + "\n")  # ASCII: no raw control characters
     else:
         _out(report.render_text(rep))
     return EXIT_OK
@@ -335,34 +394,55 @@ def cmd_apply(opts):
     try:
         rep = _load_run(opts.run_id)
     except FileNotFoundError:
-        _err("rehearse: no run %s (see `rehearse runs`)" % opts.run_id)
+        _err("rehearse: no run %s (see `rehearse runs`)" % one_line(opts.run_id))
         return EXIT_REFUSED
     changes = rep["files"]
     real_root = rep["command"]["cwd_real"]
+    files_dir = os.path.join(runs_dir(), opts.run_id, "files")
     items = [i for k in ("added", "modified", "deleted") for i in changes.get(k, [])]
     bad = [i["path"] for i in items if not shadow.safe_rel(i["path"])]
     if bad:
-        _err("rehearse: refused: the report contains unsafe paths: %s" % ", ".join(map(repr, bad)))
+        _err("rehearse: refused: the report contains unsafe paths: %s" % one_line(", ".join(map(repr, bad))))
         return EXIT_REFUSED
     if not items:
         _out("Nothing to apply: run %s changed no files.\n" % opts.run_id)
         return EXIT_OK
     if not os.path.isdir(real_root):
-        _err("rehearse: refused: the original directory %s no longer exists" % real_root)
+        _err("rehearse: refused: the original directory %s no longer exists" % one_line(real_root))
         return EXIT_REFUSED
-    conflicts = shadow.find_conflicts(real_root, changes)
+    conflicts, blocked, renames = shadow.plan_apply(real_root, files_dir, changes)
+    if blocked:
+        _err("rehearse: refused to apply run %s: %d change(s) cannot be applied safely in %s"
+             % (opts.run_id, len(blocked), one_line(real_root)))
+        for c in blocked:
+            _err("  ! %s: %s" % (one_line(c["path"]), one_line(c["reason"])))
+        _err("Nothing was written. --force does not override this.")
+        return EXIT_REFUSED
     if conflicts and not opts.force:
-        _err("rehearse: refused to apply run %s: %d conflict(s) in %s" % (opts.run_id, len(conflicts), real_root))
+        _err("rehearse: refused to apply run %s: %d conflict(s) in %s" % (opts.run_id, len(conflicts),
+                                                                          one_line(real_root)))
         for c in conflicts:
-            _err("  ! %s: %s" % (c["path"], c["reason"]))
+            _err("  ! %s: %s" % (one_line(c["path"]), one_line(c["reason"])))
         _err("Nothing was written. Re-run the rehearsal, or use --force to overwrite anyway.")
         return EXIT_REFUSED
-    done = shadow.apply_changes(real_root, os.path.join(runs_dir(), opts.run_id, "files"), changes)
-    rep.setdefault("applied", []).append({"at": now_iso(), "forced": bool(conflicts), "count": len(done)})
+    done, error = [], None
+    try:
+        shadow.apply_changes(real_root, files_dir, changes, done, renames)
+    except (OSError, shadow.ShadowError, shutil.Error) as exc:
+        error = "%s: %s" % (type(exc).__name__, exc)
+    entry = {"at": now_iso(), "forced": bool(conflicts), "count": len(done),
+             "changes": [{"kind": k, "path": p} for k, p in done]}
+    if error:
+        entry["error"] = error
+    rep.setdefault("applied", []).append(entry)
     write_json_atomic(os.path.join(runs_dir(), opts.run_id, "report.json"), rep)
-    _out("Applied run %s to %s:\n" % (opts.run_id, real_root))
+    _out("Applied run %s to %s:\n" % (opts.run_id, one_line(real_root)))
     for kind, path in done:
-        _out("  %s %s\n" % ({"added": "+", "modified": "~", "deleted": "-"}[kind], path))
+        _out("  %s %s\n" % ({"added": "+", "modified": "~", "deleted": "-", "renamed": "R"}[kind], one_line(path)))
+    if error:
+        _err("rehearse: apply stopped part-way: %s" % one_line(error))
+        _err("Only the changes listed above were written (also recorded under \"applied\" in report.json).")
+        return EXIT_ERROR
     if conflicts:
         _out("(--force: %d conflict(s) overwritten)\n" % len(conflicts))
     _out("Network requests are never replayed.\n")
@@ -384,7 +464,7 @@ def cmd_runs(opts):
         rows.append("%s  exit %-4s  files +%d ~%d -%d  requests %-3d  %s" % (
             rid, rep.get("exit", {}).get("code"), len(f.get("added", [])), len(f.get("modified", [])),
             len(f.get("deleted", [])), len(rep.get("network", {}).get("requests", [])),
-            rep.get("command", {}).get("display", "")[:60]))
+            one_line(rep.get("command", {}).get("display", "")[:60])))
     _out(("\n".join(rows) + "\n") if rows else "No runs yet.\n")
     return EXIT_OK
 
@@ -396,7 +476,7 @@ def cmd_show(opts):
         _err("rehearse: no run %s" % opts.run_id)
         return EXIT_REFUSED
     if opts.json:
-        _out(json.dumps(rep, indent=2, ensure_ascii=False) + "\n")
+        _out(json.dumps(rep, indent=2, ensure_ascii=True) + "\n")
     else:
         _out(report.render_text(rep))
     return EXIT_OK
@@ -451,9 +531,9 @@ def cmd_ticket(opts):
     _out("Status: %s\nCreated: %s\n" % (t.get("status"), t.get("created")))
     for key in ("approved_at", "committed_at", "discarded_at", "error"):
         if t.get(key):
-            _out("%s: %s\n" % (key, t[key]))
+            _out("%s: %s\n" % (key, one_line(t[key])))
     if t.get("result") is not None:
-        _out("Result: %s\n" % json.dumps(t["result"], ensure_ascii=False, indent=2))
+        _out("Result: %s\n" % visible(json.dumps(t["result"], ensure_ascii=False, indent=2)))
     if not tickets.hash_ok(t):
         _out("WARNING: this ticket does not match its hash (it was changed after creation/approval).\n")
     return EXIT_OK
@@ -470,13 +550,15 @@ def cmd_approve(opts):
         _err("rehearse: refused: ticket %s was changed after it was created (hash mismatch)." % opts.id)
         return EXIT_REFUSED
     _out(tickets.preview(t, full=True) + "\n\n")
+    _out("\n".join(tickets.summary_lines(t)) + "\n\n")
     if not opts.yes:
         try:
             sys.stdin.reconfigure(encoding="utf-8-sig")  # some shells pipe a BOM before the answer
         except (AttributeError, ValueError):
             pass
         try:
-            answer = input("Approve this exact call? It will run once when the agent commits it. [y/N] ")
+            answer = input("Approve this exact call (%d argument(s))? It will run once when the agent commits "
+                           "it. [y/N] " % (len(t["arguments"]) if isinstance(t.get("arguments"), dict) else 1))
         except EOFError:
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
@@ -491,16 +573,16 @@ def cmd_approve(opts):
 
 
 def cmd_discard(opts):
-    t = _load_ticket(opts.id)
-    if t is None:
+    if _load_ticket(opts.id) is None:
         return EXIT_REFUSED
-    if t.get("status") not in ("pending", "approved"):
-        _err("rehearse: ticket %s is %s and cannot be discarded." % (opts.id, t.get("status")))
+    try:
+        t = tickets.discard(opts.id)
+    except tickets.TicketError as exc:
+        _err("rehearse: %s." % exc)
         return EXIT_REFUSED
-    t["status"] = "discarded"
-    t["discarded_at"] = now_iso()
-    tickets.save(t)
     _out("Discarded ticket %s.\n" % opts.id)
+    if t.get("error"):
+        _out("Note: %s.\n" % one_line(t["error"]))
     return EXIT_OK
 
 

@@ -2,6 +2,7 @@
 
 Status flow: pending -> approved -> committing -> committed | failed
              pending/approved -> discarded
+             committing (its commit was interrupted: stale lock) -> discarded
 A ticket runs at most once. Its hash binds it to (server, tool, arguments).
 """
 
@@ -10,12 +11,18 @@ import json
 import os
 import re
 import secrets
-import unicodedata
+import socket
+import time
 
-from .paths import now_iso, read_json, tickets_dir, write_json_atomic
+from . import procutil, term
+from .paths import (PRIVATE_FILE_MODE, home_root, make_private_dir, now_iso, read_json, tickets_dir,
+                    write_json_atomic)
 
 ID_RE = re.compile(r"^[0-9a-f]{8}$")
 PREVIEW_LIMIT = 4000
+KEY_LIMIT = 200          # longest argument name shown before it is cut (and marked)
+SUMMARY_LIMIT = 160      # longest value shown in the one-line summary above the approval prompt
+STALE_LOCK_SECONDS = 24 * 3600  # a commit lock this old is stale even if its process id was reused
 
 
 class TicketError(Exception):
@@ -39,13 +46,15 @@ def _path(ticket_id, folder=None):
 
 
 def create(server, tool, exposed_name, arguments, folder=None):
+    if folder is None and not os.path.isdir(home_root()):
+        make_private_dir(home_root())
     folder = folder or tickets_dir()
-    os.makedirs(folder, exist_ok=True)
+    make_private_dir(folder)
     while True:
         tid = secrets.token_hex(4)
         path = _path(tid, folder)
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, PRIVATE_FILE_MODE)
         except FileExistsError:
             continue
         os.close(fd)
@@ -106,18 +115,69 @@ def hash_ok(ticket):
     return True
 
 
+def _lock_path(ticket_id, folder=None):
+    return _path(ticket_id, folder) + ".lock"
+
+
+def lock_state(ticket_id, folder=None):
+    """None (no lock), "active" or "stale".
+
+    A lock is stale when the process that took it is gone (same machine) or it is older than
+    STALE_LOCK_SECONDS. Locks written by rehearse 0.1.0 are empty: only their age counts.
+    """
+    path = _lock_path(ticket_id, folder)
+    try:
+        age = time.time() - os.path.getmtime(path)
+    except OSError:
+        return None
+    if age > STALE_LOCK_SECONDS:
+        return "stale"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        return "active"
+    if not isinstance(info, dict):
+        return "active"
+    if info.get("host") == socket.gethostname() and not procutil.pid_alive(info.get("pid")):
+        return "stale"
+    return "active"
+
+
 class CommitLock:
-    """Cross-process lock so two commits of the same ticket cannot overlap."""
+    """Cross-process lock so a commit and another commit or discard of the same ticket cannot overlap.
+
+    The lock file records the process id and host, so a lock left behind by a gate that died during a
+    commit is recognised as stale and taken over.
+    """
 
     def __init__(self, ticket_id, folder=None):
-        self.path = _path(ticket_id, folder) + ".lock"
+        self.path = _lock_path(ticket_id, folder)
+        self.ticket_id = ticket_id
+        self.folder = folder
         self.fd = None
+        self.took_over_stale = False
+
+    def _take(self):
+        self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, PRIVATE_FILE_MODE)
+        info = {"pid": os.getpid(), "host": socket.gethostname(), "created": now_iso()}
+        os.write(self.fd, json.dumps(info).encode("utf-8"))
 
     def __enter__(self):
         try:
-            self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            self._take()
         except FileExistsError:
-            raise TicketError("this ticket is already being committed (lock file %s)" % self.path)
+            if lock_state(self.ticket_id, self.folder) != "stale":
+                raise TicketError("this ticket is being committed right now (lock file %s)" % self.path)
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+            try:
+                self._take()
+            except FileExistsError:
+                raise TicketError("this ticket is being committed right now (lock file %s)" % self.path)
+            self.took_over_stale = True
         return self
 
     def __exit__(self, *exc):
@@ -129,19 +189,35 @@ class CommitLock:
         return False
 
 
+def discard(ticket_id, folder=None):
+    """Discard a ticket under the commit lock. Returns the saved ticket; raises TicketError if not allowed.
+
+    pending and approved tickets can be discarded. A "committing" ticket can be discarded only when its
+    commit was interrupted (the lock is gone or stale): the call may or may not have reached the server,
+    and the ticket is closed so it can never run again.
+    """
+    with CommitLock(ticket_id, folder) as lock:
+        t = load(ticket_id, folder)
+        status = t.get("status")
+        if status == "committing":
+            t["error"] = ("the commit was interrupted (the gate stopped during the call%s); the call may or may "
+                          "not have run on the server" % (", stale lock taken over" if lock.took_over_stale else ""))
+        elif status not in ("pending", "approved"):
+            raise TicketError("ticket %s is %s and cannot be discarded" % (ticket_id, status))
+        t["status"] = "discarded"
+        t["discarded_at"] = now_iso()
+        save(t, folder)
+        return t
+
+
 # ----------------------------------------------------------------------------- preview
 
-def visible(text):
-    """Make control and format characters (ANSI escapes, bidi overrides, zero-width) visible."""
-    out = []
-    for ch in text:
-        if ch in "\n\t":
-            out.append(ch)
-        elif unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Zl", "Zp"):
-            out.append("\\u{%04x}" % ord(ch))
-        else:
-            out.append(ch)
-    return "".join(out)
+visible = term.visible  # kept for callers of rehearse 0.1.0
+
+
+def _key(key):
+    """An argument name on one line: newlines and control characters escaped, long names cut."""
+    return term.one_line(key, KEY_LIMIT)
 
 
 def _cut(s, limit):
@@ -167,16 +243,36 @@ def render_arguments(arguments, limit=PREVIEW_LIMIT):
     for key, value in arguments.items():
         if isinstance(value, str):
             if "\n" not in value and len(value) <= 100:
-                lines.append("  %s: %s" % (visible(key), visible(json.dumps(value, ensure_ascii=False))))
+                lines.append("  %s: %s" % (_key(key), visible(json.dumps(value, ensure_ascii=False))))
             else:
-                lines.append("  %s: (text, %d chars)" % (visible(key), len(value)))
+                lines.append("  %s: (text, %d chars)" % (_key(key), len(value)))
                 for line in visible(_cut(value, limit)).split("\n"):
                     lines.append("    | " + line)
         else:
             dumped = json.dumps(_cut_strings(value, limit), indent=2, ensure_ascii=False)
             dumped_lines = visible(dumped).split("\n")
-            lines.append("  %s: %s" % (visible(key), dumped_lines[0]))
+            lines.append("  %s: %s" % (_key(key), dumped_lines[0]))
             lines.extend("  " + l for l in dumped_lines[1:])
+    return lines
+
+
+def summary_lines(ticket):
+    """One line per argument, newlines and control characters escaped, for just above the approval prompt.
+
+    Nothing an argument contains can add a line here, so the real fields cannot be pushed out of view by
+    a value or a key that looks like a preview.
+    """
+    args = ticket.get("arguments")
+    lines = ["Summary of %s/%s, %s" % (
+        term.one_line(ticket.get("server"), KEY_LIMIT), term.one_line(ticket.get("tool"), KEY_LIMIT),
+        "%d argument(s), one line each (long values are cut here, not above):" % len(args)
+        if isinstance(args, dict) else "arguments:")]
+    if isinstance(args, dict):
+        for key, value in args.items():
+            text = json.dumps(value, ensure_ascii=False)
+            lines.append("  = %s: %s" % (_key(json.dumps(key, ensure_ascii=False)), term.one_line(text, SUMMARY_LIMIT)))
+    else:
+        lines.append("  = " + term.one_line(json.dumps(args, ensure_ascii=False), SUMMARY_LIMIT))
     return lines
 
 
@@ -184,8 +280,9 @@ def preview(ticket, full=False):
     """Readable description of the stored call. full=True never shortens strings (for humans approving)."""
     limit = None if full else PREVIEW_LIMIT
     lines = [
-        "Server: %s" % visible(str(ticket.get("server"))),
-        "Tool:   %s   (exposed as %s)" % (visible(str(ticket.get("tool"))), visible(str(ticket.get("exposed_name")))),
+        "Server: %s" % term.one_line(ticket.get("server"), KEY_LIMIT),
+        "Tool:   %s   (exposed as %s)" % (term.one_line(ticket.get("tool"), KEY_LIMIT),
+                                         term.one_line(ticket.get("exposed_name"), KEY_LIMIT)),
         "Arguments:",
     ]
     args = ticket.get("arguments")
@@ -197,4 +294,5 @@ def preview(ticket, full=False):
 
 
 def summary_line(t):
-    return "%s  %-10s  %s  %s/%s" % (t.get("id"), t.get("status"), t.get("created", ""), t.get("server"), t.get("tool"))
+    return term.one_line("%s  %-10s  %s  %s/%s" % (t.get("id"), t.get("status"), t.get("created", ""),
+                                                   t.get("server"), t.get("tool")))

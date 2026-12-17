@@ -12,6 +12,7 @@ the tunnel is refused and only "TLS connection to host:port" is recorded.
 import http.client
 import http.server
 import json
+import socket
 import socketserver
 import ssl
 import sys
@@ -49,6 +50,13 @@ class Recorder:
         with self._lock:
             item["seq"] = len(self.items) + 1
             self.items.append(item)
+
+    def update(self, item, drop=(), **fields):
+        """Change a recorded item in place (a forwarded request gets its answer later)."""
+        with self._lock:
+            for key in drop:
+                item.pop(key, None)
+            item.update(fields)
 
     def snapshot(self):
         with self._lock:
@@ -226,12 +234,36 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._record(method, url, body, true_length, "captured")
         self._send(cfg.fake_status, json.dumps({"rehearse": "captured"}).encode(), [("X-Rehearse", "captured")])
 
+    def _targets_this_proxy(self, host, port):
+        """True if host:port is this proxy itself (forwarding there would loop until the run ends)."""
+        if port != self.server.server_address[1]:
+            return False
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError):
+            return False
+        own = {self.server.server_address[0], "0.0.0.0", "::", "::ffff:127.0.0.1"}
+        return any(info[4][0] in own for info in infos)
+
     def _forward(self, method, url, body, true_length):
         parts = urlsplit(url)
         scheme = parts.scheme or "http"
-        host = parts.hostname or ""
-        port = parts.port or (443 if scheme == "https" else 80)
+        try:
+            host = parts.hostname or ""
+            port = parts.port or (443 if scheme == "https" else 80)
+        except ValueError:  # a port that is not a number
+            host, port = "", 0
         target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+        if not host or self._targets_this_proxy(host, port):
+            self._record(method, url, body, true_length, "refused",
+                         note="not forwarded: the request was addressed to the rehearse proxy itself"
+                         if host else "not forwarded: no host in the request")
+            self._send(403, json.dumps({"rehearse": "refused"}).encode(), [("X-Rehearse", "refused")])
+            return
+        # recorded before anything is sent: a request that goes out but never gets an answer (the client gave
+        # up, the run ended) must still be in the report
+        item = self._record(method, url, body, true_length, "forwarded-no-answer",
+                            note="sent upstream; no answer was received before the run ended")
         try:
             if scheme == "https":
                 conn = http.client.HTTPSConnection(host, port, timeout=UPSTREAM_TIMEOUT,
@@ -256,12 +288,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             data = resp.read()
             status, reason, resp_headers = resp.status, resp.reason, resp.getheaders()
             conn.close()
-        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
-            self._record(method, url, body, true_length, "forward-failed", error=str(exc))
+        except (OSError, http.client.HTTPException, ssl.SSLError, ValueError) as exc:
+            self.server.recorder.update(item, verdict="forward-failed", error=str(exc),
+                                        note="the request may have reached the server before the error")
             self._send(502, json.dumps({"rehearse": "forward failed", "error": str(exc)}).encode(),
                        [("X-Rehearse", "forward-failed")])
             return
-        self._record(method, url, body, true_length, "forwarded", upstream_status=status)
+        self.server.recorder.update(item, drop=("note",), verdict="forwarded", upstream_status=status)
         self.send_response(status, reason)
         for k, v in resp_headers:
             lk = k.lower()
@@ -294,6 +327,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         try:
             ctx = cfg.ca.server_context(host)
+        except (ValueError, TypeError, UnicodeError) as exc:  # a host name the certificate library rejects
+            self._record("CONNECT", where, b"", 0, "refused", error=str(exc),
+                         note="HTTPS to %s: no rehearsal certificate can be made for this host name, so the "
+                              "tunnel was closed (nothing was sent upstream)." % where)
+            self.close_connection = True
+            return
+        try:
             tls_sock = ctx.wrap_socket(self.connection, server_side=True)
         except (ssl.SSLError, OSError) as exc:
             self._record("CONNECT", where, b"", 0, "refused", tls_rejected=True, error=str(exc),

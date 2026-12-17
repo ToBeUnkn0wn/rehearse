@@ -9,24 +9,28 @@ import json
 import re
 from urllib.parse import parse_qsl, quote, unquote_plus, urlsplit, urlunsplit
 
-SENSITIVE_HEADERS = {
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "x-api-key",
-}
-SENSITIVE_HEADER_WORDS = ("token", "secret", "key")
-
-SENSITIVE_FIELDS = {
+# One rule decides whether a name (header, JSON/form/multipart field, query parameter, flag, key=value,
+# environment variable) holds a secret. The name is normalised first: camelCase, kebab-case, dots and spaces
+# all become snake_case words ("X-Amz-Signature" -> x_amz_signature, "clientSecret" -> client_secret).
+# It is a secret name when
+#   - the whole name is in SENSITIVE_NAMES, or
+#   - any word is in SECRET_ANYWHERE ("aws_secret_access_key", "password_hash"), or
+#   - the last word (ignoring trailing numbers) is in SECRET_LAST ("accessToken", "X-Auth", "privateKey").
+# Words like "token" or "key" count only at the end, so "max_tokens" and "token_count" stay visible.
+SENSITIVE_NAMES = {
     "password", "passwd", "pwd", "pass", "passphrase",
     "token", "secret", "api_key", "apikey", "api_token",
     "access_token", "refresh_token", "id_token", "auth_token", "bearer",
     "client_secret", "private_key", "secret_key", "authorization", "auth",
     "session", "sessionid", "session_id", "cookie", "credentials", "otp",
+    "x_api_key", "proxy_authorization", "set_cookie",
 }
-SENSITIVE_FIELD_SUFFIXES = ("_token", "_secret", "_password", "_passwd", "_api_key", "_apikey", "_private_key")
-SENSITIVE_FIELD_PREFIXES = ("password", "secret")
+SECRET_ANYWHERE = {"password", "passwd", "passphrase", "secret", "secrets", "apikey", "credential", "credentials"}
+SECRET_LAST = {
+    "token", "key", "secret", "password", "passwd", "pwd", "pass", "passphrase", "passcode", "auth",
+    "authorization", "authentication", "cookie", "signature", "sig", "session", "sessionid", "otp", "bearer",
+    "apikey", "privatekey", "credential", "credentials",
+}
 
 KEEP_BYTES = 64 * 1024        # stored body size per request
 PARSE_LIMIT = 8 * 1024 * 1024  # largest body we parse as JSON/form before falling back to regex
@@ -36,22 +40,39 @@ def mask(value):
     return "[redacted %d chars]" % len(value)
 
 
-def is_sensitive_header(name):
-    n = name.strip().lower()
-    if n in SENSITIVE_HEADERS:
+_CAMEL_1 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_2 = re.compile(r"([a-z0-9])([A-Z])")
+_NON_WORD = re.compile(r"[^a-z0-9]+")
+
+
+def name_words(name):
+    """'X-Amz-Signature' -> ['x', 'amz', 'signature']; 'clientSecret' -> ['client', 'secret']."""
+    n = _CAMEL_2.sub(r"\1_\2", _CAMEL_1.sub(r"\1_\2", name.strip()))
+    return [w for w in _NON_WORD.split(n.lower()) if w]
+
+
+def is_secret_name(name):
+    """The single name rule used for headers, fields, query parameters, flags and key=value pairs."""
+    if not isinstance(name, str):
+        return False
+    words = name_words(name)
+    if not words:
+        return False
+    if "_".join(words) in SENSITIVE_NAMES:
         return True
-    return any(word in n for word in SENSITIVE_HEADER_WORDS)
+    if any(w in SECRET_ANYWHERE for w in words):
+        return True
+    while len(words) > 1 and words[-1].isdigit():  # X-Hub-Signature-256
+        words = words[:-1]
+    return words[-1] in SECRET_LAST
+
+
+def is_sensitive_header(name):
+    return is_secret_name(name)
 
 
 def is_sensitive_field(name):
-    if not isinstance(name, str):
-        return False
-    n = name.strip().lower().replace("-", "_")
-    if n in SENSITIVE_FIELDS:
-        return True
-    if n.endswith(SENSITIVE_FIELD_SUFFIXES):
-        return True
-    return n.startswith(SENSITIVE_FIELD_PREFIXES)
+    return is_secret_name(name)
 
 
 def redact_headers(pairs):
@@ -173,13 +194,18 @@ _QUOTED_PAIR = re.compile(r"([\"'])([A-Za-z0-9_\-]{1,64})\1(\s*[:=]\s*)([\"'])((
 _KWARG = re.compile(r"(?<![\w-])([A-Za-z_][A-Za-z0-9_\-]{0,63})(\s*=\s*)([\"'])((?:(?!\3)[^\\]|\\.)*)\3")
 _AUTH_SCHEME = re.compile(r"\b(Bearer|Basic|Digest|Token)(\s+)([A-Za-z0-9._~+/=\-]{6,})", re.IGNORECASE)
 _USERINFO = re.compile(r"\b([A-Za-z][A-Za-z0-9+.\-]*://)([^/\s@:\"']+:[^/\s@\"']*)@")
+_PATH_TOKEN = re.compile(r"(?i)(/bot)(\d{3,}:[A-Za-z0-9_\-]{6,})")  # /bot123456:AAE.../sendMessage
+_MYSQL_PASSWORD = re.compile(r"(?i)(\b(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlshow|mysqlcheck|mariadb|"
+                             r"mariadb-dump|mariadb-admin)(?:\.exe)?\b[^\n|;&]*?\s)-p([^\s\"']+)")
+MYSQL_PROGRAMS = {"mysql", "mysqldump", "mysqladmin", "mysqlimport", "mysqlshow", "mysqlcheck", "mariadb",
+                  "mariadb-dump", "mariadb-admin"}
 _FLAG = re.compile(r"(?<!\S)(--?[A-Za-z][A-Za-z0-9_-]*)(=|\s+)(\"[^\"]*\"|'[^']*'|[^\s\"']+)")
 USER_FLAGS = {"-u", "--user", "--proxy-user", "-U"}
 AUTH_SCHEMES = {"bearer", "basic", "digest", "token"}
 
 
 def _sensitive_name(name):
-    return is_sensitive_field(name) or is_sensitive_header(name)
+    return is_secret_name(name)
 
 
 def _flag_is_sensitive(flag):
@@ -232,17 +258,31 @@ def redact_patterns(text, found=None):
         lambda m: m.group(1) + "=" + keep(m.group(2)) if is_sensitive_field(m.group(1)) else m.group(0), text)
     text = _AUTH_SCHEME.sub(lambda m: m.group(1) + m.group(2) + keep(m.group(3)), text)
     text = _USERINFO.sub(lambda m: m.group(1) + keep(m.group(2)) + "@", text)
+    text = _PATH_TOKEN.sub(lambda m: m.group(1) + keep(m.group(2)), text)
+    text = _MYSQL_PASSWORD.sub(lambda m: m.group(1) + "-p" + keep(m.group(2)), text)
     return text
+
+
+def _program(token):
+    base = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base[:-4] if base.endswith(".exe") else base
 
 
 def redact_argv(argv):
     """Return (redacted copy of argv, secret values found). The real argv is never changed."""
     out, found = [], []
     pending_flag = None
+    mysql = False
     for arg in argv:
         if pending_flag is not None:
             out.append(_mask_flag_value(pending_flag, arg, found))
             pending_flag = None
+            continue
+        if _program(arg) in MYSQL_PROGRAMS:
+            mysql = True
+        elif mysql and arg.startswith("-p") and len(arg) > 2 and not arg.startswith("-p="):
+            found.append(arg[2:])  # mysql -pPASSWORD: the password is glued to the flag
+            out.append("-p" + mask(arg[2:]))
             continue
         if arg.startswith("-") and "=" not in arg and _flag_is_sensitive(arg):
             out.append(arg)
@@ -296,8 +336,9 @@ def redact_url(url):
     query = parts.query
     if query:
         pairs = parse_qsl(query, keep_blank_values=True)
-        if any(is_sensitive_field(k) for k, _ in pairs):
+        if any(is_secret_name(k) for k, _ in pairs):
             query = "&".join(
-                quote(k, safe="") + "=" + (mask(v) if is_sensitive_field(k) else quote(v, safe=""))
+                quote(k, safe="") + "=" + (mask(v) if is_secret_name(k) else quote(v, safe=""))
                 for k, v in pairs)
-    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+    path = _PATH_TOKEN.sub(lambda m: m.group(1) + mask(m.group(2)), parts.path)
+    return urlunsplit((parts.scheme, netloc, path, query, parts.fragment))
